@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 한 폴더에 넣을 수 있는 후보 수. 판이 항상 3×3이라 가운데를 뺀 8칸이다.
+/// 한 폴더에 넣을 수 있는 후보 수. 돌림판을 8칸까지 나눈다.
 const maxItems = 8;
 
 class Pick {
@@ -41,6 +41,7 @@ class Folder {
 // ponytail: 바꿀 때마다 전체를 다시 쓴다. 두 사람이 쓰는 몇 KB라 충분하고, 커지면 sqflite로.
 class Store extends ChangeNotifier {
   static const _key = 'folders_v1';
+  static const _soundKey = 'sound_on';
   final List<Folder> folders = [];
   SharedPreferences? _prefs;
 
@@ -98,6 +99,13 @@ class Store extends ChangeNotifier {
   void removeItem(Folder f, int i) {
     f.items.removeAt(i);
     _save();
+  }
+
+  /// 핀이 딸깍판을 칠 때 소리를 낼지. 처음에는 켜져 있다.
+  bool get soundOn => _prefs?.getBool(_soundKey) ?? true;
+  set soundOn(bool on) {
+    _prefs?.setBool(_soundKey, on);
+    notifyListeners();
   }
 
   void addPick(Folder f, String name) {

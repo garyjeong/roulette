@@ -18,3 +18,8 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  fonts:
+    # Noto Sans KR 가변 글꼴(굵기 100~900)에서 한글·영문·문장부호만 남긴 것. 한자는 폰 글꼴로 대신 그린다.
+    - family: NotoSansKR
+      fonts:
+        - asset: assets/fonts/NotoSansKR.ttf

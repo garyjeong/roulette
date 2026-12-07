@@ -1,18 +1,27 @@
+import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'history_screen.dart';
 import 'main.dart';
 import 'palette.dart';
 import 'store.dart';
+import 'wheel.dart';
 
-/// 3×3 판에서 둘레 8칸을 시계 방향으로 도는 순서(행 우선 칸 번호). 4번이 가운데.
-const ring = [0, 1, 2, 5, 8, 7, 6, 3];
+/// 핀이 딸깍판을 칠 때 나는 소리. 안드로이드 SoundPool을 MainActivity가 튼다(없으면 조용히 넘어간다).
+const _clickSound = OptionalMethodChannel('roulette/click');
 
-/// 불이 [from] 칸에 있을 때 [laps]바퀴를 더 돌고 [target] 칸에서 멈추려면 몇 칸을 지나야 하는지.
-int stepsTo(int from, int target, int n, {int laps = 3}) => n * laps + (target - from) % n;
+/// 핀에 밀렸던 딸깍판이 제자리로 튕겨 돌아오는 용수철(약 14Hz, 60ms 안에 잦아듦).
+final _spring = SpringSimulation(const SpringDescription(mass: 1, stiffness: 8100, damping: 34), 1, 0, 0);
+
+const _ease = Cubic(0.2, 0.8, 0.2, 1);
+
+enum _Phase { idle, spinning, landed, result }
 
 class FolderScreen extends StatefulWidget {
   const FolderScreen({super.key, required this.folderId, this.startEditing = false});
@@ -24,26 +33,50 @@ class FolderScreen extends StatefulWidget {
 }
 
 class _FolderScreenState extends State<FolderScreen> with SingleTickerProviderStateMixin {
-  late final AnimationController _ctrl =
-      AnimationController(vsync: this, duration: const Duration(milliseconds: 3600))
-        ..addListener(_onTick)
-        ..addStatusListener(_onStatus);
-  late final Animation<double> _curve = CurvedAnimation(parent: _ctrl, curve: Curves.easeOutCubic);
+  late final Ticker _ticker = createTicker(_tick);
   final _rng = Random();
+  final _angle = ValueNotifier<double>(0); // 판 각도(°), 위쪽 0°·시계 방향 +
+  final _flap = ValueNotifier<double>(0); // 딸깍판 기울기(°)
+  final _textFade = ValueNotifier<double>(1); // 빨리 돌 때 이름을 흐리게
 
-  late bool _editing = widget.startEditing;
-  int _lit = -1; // 불이 켜진 후보 번호, 없으면 -1
-  bool _done = false;
-  int _from = 0, _steps = 0, _target = 0;
-  double _turn = 0; // 판 위에 손가락으로 그린 각도 합
-  double? _lastAngle;
+  _Phase _phase = _Phase.idle;
+  SpinPlan? _plan;
+  double _planAt = -1; // 첫 프레임에서 정한다
+  bool _saved = false;
+  int _win = -1; // 마지막으로 뽑힌 칸
+  String _winName = '';
+  Timer? _reveal;
 
+  // 손으로 돌리기
+  int? _pointer;
+  Offset _downAt = Offset.zero;
+  bool _dragging = false;
+  double _grab = 0; // 손가락이 가리키는 각도
+  final _samples = <(double, double)>[]; // 마지막 0.1초의 (시각, 판 각도)
+  double? _flickAt; // 약하게 튕겨 잠깐 미끄러지는 중
+  double _flickFrom = 0, _flickV = 0;
+
+  // 딸깍판·소리·진동
+  int _dir = 1;
+  int _lastPin = 0;
+  double _prevAngle = 0, _prevAt = 0;
+  double _held = 0; // 핀에 밀려 있는 기울기
+  double? _springAt;
+  double _springFrom = 0;
+  double _lastClick = -1, _lastBuzz = -1;
+
+  late int _shownN = _n;
+
+  /// 지금 그리는 프레임의 시각(초). 움직임은 모두 이 시계로 계산한다(테스트의 가짜 시계와도 맞는다).
+  double get _now => SchedulerBinding.instance.currentFrameTimeStamp.inMicroseconds / 1e6;
   Folder? get _folder => store.byId(widget.folderId);
-  bool get _spinning => _ctrl.isAnimating;
+  int get _n => _folder?.items.length ?? 0;
+  bool get _busy => _phase == _Phase.spinning || _phase == _Phase.landed;
 
   @override
   void initState() {
     super.initState();
+    if (_n >= 2) _angle.value = -pinGap(_n) / 2; // 딸깍판이 핀 사이에서 시작
     if (widget.startEditing) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _addItems());
     }
@@ -51,93 +84,239 @@ class _FolderScreenState extends State<FolderScreen> with SingleTickerProviderSt
 
   @override
   void dispose() {
-    _ctrl.dispose();
+    // 돌던 중에 나가도 이미 뽑힌 결과는 기록에 남긴다.
+    final plan = _plan, f = _folder;
+    if (plan != null && !_saved && f != null && plan.winner < f.items.length) {
+      final name = f.items[plan.winner];
+      scheduleMicrotask(() => store.addPick(f, name));
+    }
+    _reveal?.cancel();
+    _ticker.dispose();
+    _angle.dispose();
+    _flap.dispose();
+    _textFade.dispose();
     super.dispose();
   }
 
-  void _onTick() {
-    final n = _folder?.items.length ?? 0;
-    if (n == 0) return;
-    final lit = (_from + (_curve.value * _steps).floor()) % n;
-    if (lit != _lit) {
-      HapticFeedback.selectionClick();
-      setState(() => _lit = lit);
+  // ── 움직임 ──────────────────────────────────────────
+
+  void _wake() {
+    if (_n >= 2) _lastPin = (_angle.value / pinGap(_n)).floor();
+    _prevAngle = _angle.value;
+    _prevAt = -1;
+    if (!_ticker.isActive) _ticker.start();
+  }
+
+  void _tick(Duration _) {
+    final now = _now;
+    if (_prevAt < 0) _prevAt = now;
+    final plan = _plan;
+    if (plan != null && _planAt < 0) _planAt = now;
+    if (_flickAt != null && _flickAt! < 0) _flickAt = now;
+    var a = _angle.value;
+    final double speed;
+    if (plan != null) {
+      final t = now - _planAt;
+      a = plan.angleAt(t);
+      speed = plan.speedAt(t);
+      _dir = plan.dir;
+    } else if (_flickAt != null) {
+      final t = min(now - _flickAt!, 0.18);
+      a = _flickFrom + _flickV * (t - t * t / 0.36);
+      speed = (_flickV * (1 - t / 0.18)).abs();
+      if (t >= 0.18) _flickAt = null;
+    } else {
+      speed = (a - _prevAngle).abs() / max(now - _prevAt, 1 / 240);
+    }
+    if (plan == null && a != _prevAngle) _dir = a > _prevAngle ? 1 : -1;
+    _prevAngle = a;
+    _prevAt = now;
+    _angle.value = a;
+    _textFade.value = 1 - 0.65 * ((speed - 480) / 240).clamp(0.0, 1.0);
+    if (_n >= 2) {
+      final q = pinGap(_n);
+      _pinPass(a, q, speed, now, plan != null && now - _planAt > plan.end - 0.25);
+      _flap.value = _flapper(a, q, now);
+    }
+    if (plan != null && now - _planAt >= plan.end) _land(plan);
+    if (_plan == null && _flickAt == null && _pointer == null && _springAt == null) _ticker.stop();
+  }
+
+  /// 핀이 딸깍판을 넘어갈 때 한 번 딸깍. 소리는 초당 12번, 진동은 0.25초에 한 번까지.
+  void _pinPass(double a, double q, double speed, double now, bool ending) {
+    final k = (a / q).floor();
+    if (k == _lastPin) return;
+    _lastPin = k;
+    if (store.soundOn && now - _lastClick >= 1 / 12) {
+      _lastClick = now;
+      _clickSound.invokeMethod<void>('play', speed >= 600 ? 0.18 : (speed >= 180 ? 0.30 : 0.45));
+    }
+    if (speed < 600 && !ending && now - _lastBuzz >= 0.25) {
+      _lastBuzz = now;
+      speed >= 180 ? HapticFeedback.selectionClick() : HapticFeedback.lightImpact();
     }
   }
 
-  void _onStatus(AnimationStatus s) {
-    if (s == AnimationStatus.completed) _finish();
+  /// 다가오는 핀이 5.5° 앞에서 딸깍판을 밀기 시작해 최대 26°까지 휜다. 핀이 지나가면 용수철로 돌아온다.
+  double _flapper(double a, double q, double now) {
+    final d = (-_dir * a) % q;
+    if (d < 5.5) {
+      final x = 1 - d / 5.5;
+      _held = -_dir * 26 * x * x * (3 - 2 * x);
+      _springAt = null;
+      return _held;
+    }
+    if (_held != 0) {
+      _springFrom = _held;
+      _springAt = now;
+      _held = 0;
+    }
+    final at = _springAt;
+    if (at == null) return 0;
+    final t = now - at;
+    final v = _springFrom * _spring.x(t);
+    if (t > 0.5 || (v.abs() < 0.15 && (_springFrom * _spring.dx(t)).abs() < 2)) {
+      _springAt = null;
+      return 0;
+    }
+    return v.sign == _springFrom.sign ? v : v.clamp(-9.0, 9.0);
   }
 
-  void _finish() {
-    final f = _folder;
-    if (f == null) return;
-    HapticFeedback.heavyImpact();
+  void _spin({int dir = 1, double speed = 0}) {
+    if (_n < 2 || _busy) return;
+    _flickAt = null;
+    _plan = SpinPlan.make(_rng, _n, _angle.value, dir: dir, speed: speed);
+    _planAt = -1;
+    _saved = false;
     setState(() {
-      _lit = _target;
-      _done = true;
+      _reveal?.cancel();
+      _phase = _Phase.spinning;
     });
-    store.addPick(f, f.items[_target]);
+    _wake();
   }
 
-  void _spin() {
+  void _land(SpinPlan plan) {
+    _plan = null;
+    HapticFeedback.mediumImpact();
     final f = _folder;
-    if (f == null || _spinning || _editing) return;
-    final n = f.items.length;
-    if (n < 2) {
-      _addItems();
+    final name = f != null && plan.winner < f.items.length ? f.items[plan.winner] : '';
+    if (!_saved && f != null && name.isNotEmpty) {
+      _saved = true;
+      store.addPick(f, name);
+    }
+    setState(() {
+      _phase = _Phase.landed;
+      _win = plan.slot;
+      _winName = name;
+    });
+    _reveal = Timer(const Duration(milliseconds: 400), () {
+      if (mounted) setState(() => _phase = _Phase.result);
+    });
+  }
+
+  void _clearResult() {
+    _reveal?.cancel();
+    if (_phase == _Phase.result) _phase = _Phase.idle;
+  }
+
+  // ── 손으로 돌리기 ──────────────────────────────────────
+
+  bool _canGrab(Offset pos) {
+    final r = (pos - wheelCenter).distance;
+    return _n >= 2 && !_busy && r >= 48 && r <= 176;
+  }
+
+  double _pointerAngle(Offset pos) => atan2(pos.dx - wheelCenter.dx, wheelCenter.dy - pos.dy) * 180 / pi;
+
+  void _down(PointerDownEvent e) {
+    if (_pointer != null || !_canGrab(e.localPosition)) return;
+    _pointer = e.pointer;
+    _downAt = e.localPosition;
+    _dragging = false;
+    _flickAt = null;
+    _wake();
+  }
+
+  void _move(PointerMoveEvent e) {
+    if (e.pointer != _pointer) return;
+    final pos = e.localPosition;
+    if (!_dragging) {
+      if ((pos - _downAt).distance < 8) return;
+      _dragging = true;
+      _grab = _pointerAngle(pos);
+      _samples.clear();
+      if (_phase == _Phase.result) setState(_clearResult);
       return;
     }
-    _target = _rng.nextInt(n);
-    _from = _lit < 0 ? 0 : _lit;
-    _steps = stepsTo(_from, _target, n);
-    setState(() => _done = false);
-    if (MediaQuery.of(context).disableAnimations) {
-      _finish();
-    } else {
-      _ctrl.forward(from: 0);
+    if ((pos - wheelCenter).distance < 40) return; // 가운데 가까이선 마지막 각도를 지킨다
+    final g = _pointerAngle(pos);
+    var d = g - _grab;
+    if (d > 180) d -= 360;
+    if (d < -180) d += 360;
+    _grab = g;
+    _angle.value += d;
+    final t = e.timeStamp.inMicroseconds / 1e6;
+    _samples.add((t, _angle.value));
+    while (_samples.length > 2 && t - _samples.first.$1 > 0.1) {
+      _samples.removeAt(0);
     }
   }
 
-  void _reset() {
-    _ctrl.stop();
-    _lit = -1;
-    _done = false;
+  void _up(PointerEvent e) {
+    if (e.pointer != _pointer) return;
+    _pointer = null;
+    if (!_dragging) return;
+    _dragging = false;
+    final v = _releaseSpeed(e.timeStamp.inMicroseconds / 1e6);
+    if (e is PointerUpEvent && v.abs() >= 200) {
+      _spin(dir: v > 0 ? 1 : -1, speed: v.abs());
+    } else if (v != 0) {
+      // 약하게 놓으면 0.18초 동안 조금(최대 18°) 미끄러지고 멈춘다. 뽑기는 없다.
+      _flickAt = -1;
+      _flickFrom = _angle.value;
+      _flickV = v.clamp(-200.0, 200.0);
+    }
   }
 
-  void _toggleEdit() => setState(() {
-        _reset();
-        _editing = !_editing;
-      });
+  /// 놓기 직전 0.1초의 각도를 직선으로 맞춘 기울기(°/s). 0.12초 넘게 멈춰 있었으면 0.
+  double _releaseSpeed(double upAt) {
+    if (_samples.length < 2 || upAt - _samples.last.$1 > 0.12) return 0;
+    final n = _samples.length;
+    var mt = 0.0, ma = 0.0;
+    for (final (t, a) in _samples) {
+      mt += t / n;
+      ma += a / n;
+    }
+    var num = 0.0, den = 0.0;
+    for (final (t, a) in _samples) {
+      num += (t - mt) * (a - ma);
+      den += (t - mt) * (t - mt);
+    }
+    return den == 0 ? 0 : num / den;
+  }
 
-  /// 「+」를 누르면 시트가 열리고, 하나 넣을 때마다 다시 열린다. 내리면 멈춘다.
+  // ── 후보·폴더 고치기 ──────────────────────────────────
+
+  /// 「후보 넣기」를 누르면 이름 시트가 열리고, 하나 넣을 때마다 다시 열린다. 내리면 멈춘다.
   Future<void> _addItems() async {
     final f = _folder;
-    if (f == null) return;
-    setState(() {
-      _reset();
-      _editing = true;
-    });
+    if (f == null || _busy) return;
+    setState(_clearResult);
     while (f.items.length < maxItems && mounted) {
       final name = await askName(context,
-          title: '후보 넣기 (${f.items.length + 1}/$maxItems)', action: '넣기', hint: '예: 김치찌개');
+          title: '후보 넣기 (${f.items.length + 1}/$maxItems)',
+          action: '넣기',
+          hint: '예: 김치찌개',
+          taken: f.items.contains);
       if (name == null || !mounted) return;
-      if (f.items.contains(name)) {
-        _toast('「$name」은(는) 이미 있어요');
-        continue;
-      }
       store.addItem(f, name);
     }
   }
 
   Future<void> _renameItem(Folder f, int i) async {
-    final name = await askName(context, title: '후보 이름 고치기', action: '고치기', initial: f.items[i]);
-    if (name == null || name == f.items[i]) return;
-    if (f.items.contains(name)) {
-      _toast('「$name」은(는) 이미 있어요');
-      return;
-    }
-    store.renameItem(f, i, name);
+    final name = await askName(context,
+        title: '후보 이름 고치기', action: '고치기', initial: f.items[i], taken: f.items.contains);
+    if (name != null && name != f.items[i]) store.renameItem(f, i, name);
   }
 
   Future<void> _renameFolder(Folder f) async {
@@ -162,35 +341,91 @@ class _FolderScreenState extends State<FolderScreen> with SingleTickerProviderSt
     store.deleteFolder(f);
   }
 
-  void _toast(String text) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+  Future<void> _openEditor() async {
+    final f = _folder;
+    if (f == null || _busy) return;
+    setState(_clearResult);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
+      builder: (sheet) => ListenableBuilder(
+        listenable: store,
+        builder: (sheet, _) {
+          final p = Palette.of(sheet);
+          final n = f.items.length;
+          return SafeArea(
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.fromLTRB(20, 0, 8, 12),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Text('후보 편집 · $n/$maxItems',
+                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                ),
+                for (var i = 0; i < n; i++)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 56),
+                    child: Row(children: [
+                      _Dot(color: p.slots[i]),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(f.items[i], style: TextStyle(fontSize: 17, height: 1.35, color: p.ink)),
+                      ),
+                      IconButton(
+                        tooltip: '「${f.items[i]}」 이름 고치기',
+                        onPressed: () => _renameItem(f, i),
+                        icon: Icon(Icons.edit_outlined, color: p.muted),
+                      ),
+                      IconButton(
+                        tooltip: '「${f.items[i]}」 지우기',
+                        onPressed: () => store.removeItem(f, i),
+                        icon: Icon(Icons.close_rounded, color: p.muted),
+                      ),
+                    ]),
+                  ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(0, 12, 12, 8),
+                  child: FilledButton.icon(
+                    onPressed: n < maxItems ? _addItems : null,
+                    icon: const Icon(Icons.add),
+                    label: Text(n < maxItems ? '후보 넣기' : '후보는 $maxItems개까지예요'),
+                  ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.drive_file_rename_outline, color: p.muted),
+                  title: const Text('폴더 이름 바꾸기'),
+                  onTap: () => _renameFolder(f),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.delete_outline_rounded, color: p.muted),
+                  title: const Text('폴더 지우기'),
+                  onTap: () {
+                    Navigator.pop(sheet);
+                    _deleteFolder(f);
+                  },
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
   }
 
-  // 판 위에 손가락으로 원을 그리면 돌린다.
-  void _panStart(DragStartDetails d, double side) {
-    _turn = 0;
-    _lastAngle = _angle(d.localPosition, side);
+  /// 후보 수가 바뀌면 핀 간격도 바뀐다. 딸깍판이 핀 사이에 오게 판을 맞춘다.
+  void _align() {
+    if (!mounted || _n < 2 || _busy) return;
+    final q = pinGap(_n);
+    _angle.value = ((_angle.value / q).floor() + 0.5) * q;
+    _flap.value = 0;
   }
 
-  void _panUpdate(DragUpdateDetails d, double side) {
-    final a = _angle(d.localPosition, side);
-    final last = _lastAngle;
-    _lastAngle = a;
-    if (last == null) return;
-    var delta = a - last;
-    if (delta > pi) delta -= 2 * pi;
-    if (delta < -pi) delta += 2 * pi;
-    _turn += delta;
-    if (_turn.abs() > 4.2) {
-      _turn = 0;
-      _lastAngle = null;
-      _spin();
-    }
-  }
-
-  double _angle(Offset o, double side) => atan2(o.dy - side / 2, o.dx - side / 2);
+  // ── 화면 ──────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
@@ -201,71 +436,93 @@ class _FolderScreenState extends State<FolderScreen> with SingleTickerProviderSt
         if (f == null) return const Scaffold();
         final p = Palette.of(context);
         final n = f.items.length;
-        if (_lit >= n) _reset(); // 후보가 지워져 불이 칸 밖에 있을 때
-
-        final String hint;
-        if (_editing) {
-          hint = '칸을 누르면 이름을 고쳐요. 후보는 8개까지 넣을 수 있어요.';
-        } else if (n < 2) {
-          hint = '후보가 2개 이상이어야 돌릴 수 있어요.';
-        } else if (_done) {
-          hint = '';
-        } else {
-          hint = '가운데를 누르거나 판에 원을 그리면 돌아가요.';
+        if (n != _shownN) {
+          _shownN = n;
+          WidgetsBinding.instance.addPostFrameCallback((_) => _align());
         }
+        final side = min(336.0, MediaQuery.sizeOf(context).width - 48);
+        final slots = slotCount(n);
+        final info = switch (n) {
+          0 => '후보를 2개 이상 넣어 주세요',
+          1 => '1개 더 넣으면 돌릴 수 있어요',
+          _ => '후보 $n개 · ${slots > n ? '${slots ~/ n}칸씩 · ' : ''}모두 같은 확률',
+        };
+        final shown = _phase == _Phase.result;
 
         return Scaffold(
           appBar: AppBar(
             title: Text(f.name, overflow: TextOverflow.ellipsis),
             actions: [
-              TextButton(
-                onPressed: _spinning
+              IconButton(
+                tooltip: store.soundOn ? '소리 끄기' : '소리 켜기',
+                onPressed: () => store.soundOn = !store.soundOn,
+                icon: Icon(store.soundOn ? Icons.volume_up_rounded : Icons.volume_off_rounded),
+              ),
+              IconButton(
+                tooltip: '기록',
+                onPressed: _busy
                     ? null
-                    : () => Navigator.push(
-                        context, MaterialPageRoute(builder: (_) => HistoryScreen(folder: f))),
-                child: const Text('기록'),
+                    : () => Navigator.push(context, MaterialPageRoute(builder: (_) => HistoryScreen(folder: f))),
+                icon: const Icon(Icons.history_rounded),
               ),
-              TextButton(onPressed: _spinning ? null : _toggleEdit, child: Text(_editing ? '완료' : '편집')),
-              PopupMenuButton<int>(
-                tooltip: '폴더 메뉴',
-                enabled: !_spinning,
-                onSelected: (v) => v == 0 ? _renameFolder(f) : _deleteFolder(f),
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 0, child: Text('폴더 이름 바꾸기')),
-                  PopupMenuItem(value: 1, child: Text('폴더 지우기')),
-                ],
+              IconButton(
+                tooltip: '후보 편집',
+                onPressed: _busy ? null : _openEditor,
+                icon: const Icon(Icons.edit_outlined),
               ),
+              const SizedBox(width: 4),
             ],
           ),
-          bottomNavigationBar: _done && !_editing
-              ? SafeArea(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                    child: FilledButton(onPressed: _spin, child: const Text('다시 돌리기')),
-                  ),
-                )
-              : null,
+          bottomNavigationBar: SafeArea(
+            child: Padding(padding: const EdgeInsets.fromLTRB(24, 8, 24, 16), child: _button(p, n)),
+          ),
           body: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+            padding: const EdgeInsets.fromLTRB(24, 4, 24, 24),
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 0, 4, 20),
-                child: Text(
-                  n < 2 ? '후보 $n개' : '후보 $n개 · 모두 같은 확률',
-                  style: TextStyle(fontSize: 14, color: p.muted),
+              SizedBox(
+                height: 24,
+                child: Center(child: Text(info, style: TextStyle(fontSize: 14, color: p.muted))),
+              ),
+              const SizedBox(height: 11),
+              Center(
+                child: SizedBox(
+                  width: side,
+                  height: side * wheelBox.height / wheelBox.width,
+                  child: FittedBox(
+                    child: RawGestureDetector(
+                      gestures: {
+                        _Grab: GestureRecognizerFactoryWithHandlers<_Grab>(() => _Grab(_canGrab), (_) {}),
+                      },
+                      child: Listener(
+                        onPointerDown: _down,
+                        onPointerMove: _move,
+                        onPointerUp: _up,
+                        onPointerCancel: _up,
+                        child: Semantics(
+                          image: true,
+                          label: shown ? '돌림판, $_winName에 멈춤' : '돌림판',
+                          child: PinWheel(
+                            names: f.items,
+                            angle: _angle,
+                            flap: _flap,
+                            textFade: _textFade,
+                            win: _win,
+                            lit: shown,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ),
-              LayoutBuilder(builder: (context, c) {
-                final side = c.maxWidth;
-                return GestureDetector(
-                  onPanStart: _editing ? null : (d) => _panStart(d, side),
-                  onPanUpdate: _editing ? null : (d) => _panUpdate(d, side),
-                  child: SizedBox.square(dimension: side, child: _board(f, p)),
-                );
-              }),
-              const SizedBox(height: 24),
-              Text(hint,
-                  textAlign: TextAlign.center, style: TextStyle(fontSize: 14, height: 1.6, color: p.muted)),
+              AnimatedSize(
+                duration: const Duration(milliseconds: 280),
+                curve: _ease,
+                alignment: Alignment.topCenter,
+                child: shown ? _card(p) : const SizedBox(width: double.infinity),
+              ),
+              const SizedBox(height: 16),
+              _list(p, f, shown ? _winName : null),
             ],
           ),
         );
@@ -273,151 +530,107 @@ class _FolderScreenState extends State<FolderScreen> with SingleTickerProviderSt
     );
   }
 
-  Widget _board(Folder f, Palette p) {
-    const gap = 10.0;
-    final firstEmpty = f.items.length;
-    Widget cell(int c) {
-      if (c == 4) return _center(f, p);
-      final i = ring.indexOf(c);
-      if (i < f.items.length) return _tile(f, p, i);
-      return _emptySlot(p, showAdd: i == firstEmpty);
+  Widget _button(Palette p, int n) {
+    if (n < 2) {
+      return FilledButton.icon(onPressed: _addItems, icon: const Icon(Icons.add), label: const Text('후보 넣기'));
     }
-
-    return Column(children: [
-      for (var r = 0; r < 3; r++) ...[
-        if (r > 0) const SizedBox(height: gap),
-        Expanded(
-          child: Row(children: [
-            for (var col = 0; col < 3; col++) ...[
-              if (col > 0) const SizedBox(width: gap),
-              Expanded(child: cell(r * 3 + col)),
-            ],
-          ]),
-        ),
-      ],
-    ]);
+    return FilledButton(
+      onPressed: _busy ? null : _spin,
+      style: FilledButton.styleFrom(
+        disabledBackgroundColor: p.btn.withValues(alpha: 0.55),
+        disabledForegroundColor: p.onBtn.withValues(alpha: 0.85),
+      ),
+      child: Text(_busy ? '돌리는 중' : (_phase == _Phase.result ? '다시 돌리기' : '돌리기')),
+    );
   }
 
-  Widget _tile(Folder f, Palette p, int i) {
-    final on = i == _lit;
-    final bg = on ? p.accent : p.tile(i);
-    final fg = on ? p.onAccent : p.ink;
-    return AnimatedScale(
-      scale: on && _done ? 1.07 : 1,
-      duration: const Duration(milliseconds: 260),
-      curve: Curves.easeOutBack,
-      child: Material(
-        color: bg,
-        borderRadius: BorderRadius.circular(18),
-        elevation: on ? 6 : 0,
-        shadowColor: p.accent.withValues(alpha: 0.5),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: _editing ? () => _renameItem(f, i) : null,
-          child: Stack(children: [
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(8),
-                child: Text(
-                  f.items[i],
-                  textAlign: TextAlign.center,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, height: 1.25, color: fg),
+  Widget _card(Palette p) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 280),
+      curve: _ease,
+      builder: (context, v, child) =>
+          Opacity(opacity: v, child: Transform.translate(offset: Offset(0, 14 * (1 - v)), child: child)),
+      child: Container(
+        width: double.infinity,
+        margin: const EdgeInsets.only(top: 16),
+        constraints: const BoxConstraints(minHeight: 104),
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
+        decoration: BoxDecoration(
+          color: p.card,
+          borderRadius: BorderRadius.circular(20),
+          boxShadow: const [BoxShadow(color: Color(0x14000000), blurRadius: 2, offset: Offset(0, 1))],
+        ),
+        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          Text('뽑혔어요', style: TextStyle(fontSize: 14, color: p.muted)),
+          const SizedBox(height: 2),
+          Text(
+            _winName,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: _winName.characters.length <= 6 ? 40 : 30,
+              fontWeight: FontWeight.w800,
+              height: 1.15,
+              color: p.ink,
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  /// 후보 목록. 2열, 글자가 크거나 화면이 좁으면 1열. 이름은 자르지 않는다.
+  Widget _list(Palette p, Folder f, String? win) {
+    final narrow = MediaQuery.textScalerOf(context).scale(10) >= 13 || MediaQuery.sizeOf(context).width < 360;
+    final cols = narrow ? 1 : 2;
+    Widget item(int i) => ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 36),
+          child: Row(children: [
+            _Dot(color: p.slots[i]),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                f.items[i],
+                style: TextStyle(
+                  fontSize: 15,
+                  height: 20 / 15,
+                  fontWeight: f.items[i] == win ? FontWeight.w700 : FontWeight.w500,
+                  color: p.ink,
                 ),
               ),
             ),
-            if (_editing)
-              Positioned(
-                top: 0,
-                right: 0,
-                child: IconButton(
-                  tooltip: '「${f.items[i]}」 지우기',
-                  iconSize: 18,
-                  color: p.muted,
-                  onPressed: () => setState(() {
-                    _reset();
-                    store.removeItem(f, i);
-                  }),
-                  icon: const Icon(Icons.close),
-                ),
-              ),
           ]),
-        ),
-      ),
-    );
+        );
+    return Column(children: [
+      for (var i = 0; i < f.items.length; i += cols)
+        Row(children: [
+          for (var c = 0; c < cols; c++) ...[
+            if (c > 0) const SizedBox(width: 10),
+            Expanded(child: i + c < f.items.length ? item(i + c) : const SizedBox()),
+          ],
+        ]),
+    ]);
   }
+}
 
-  Widget _emptySlot(Palette p, {required bool showAdd}) {
-    return Material(
-      color: p.empty,
-      borderRadius: BorderRadius.circular(18),
-      clipBehavior: Clip.antiAlias,
-      child: showAdd
-          ? InkWell(
-              onTap: _spinning ? null : _addItems,
-              child: Center(
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(Icons.add, color: p.accent, size: 26),
-                  if (_editing)
-                    Text('추가', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: p.accent)),
-                ]),
-              ),
-            )
-          : const SizedBox.expand(),
-    );
-  }
+class _Dot extends StatelessWidget {
+  const _Dot({required this.color});
+  final Color color;
 
-  Widget _center(Folder f, Palette p) {
-    final n = f.items.length;
-    final Widget child;
-    final String label;
-    if (_editing) {
-      label = '편집 끝내기';
-      child = Text('완료', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: p.accent));
-    } else if (n < 2) {
-      label = '후보 넣기';
-      child = Text('후보를\n2개 이상\n넣어 주세요',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 13, height: 1.35, fontWeight: FontWeight.w700, color: p.accent));
-    } else if (_done && _lit >= 0) {
-      label = '뽑힌 후보 ${f.items[_lit]}';
-      child = Column(mainAxisSize: MainAxisSize.min, children: [
-        Text('뽑혔어요', style: TextStyle(fontSize: 12, color: p.muted)),
-        const SizedBox(height: 2),
-        FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Text(f.items[_lit],
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, letterSpacing: -0.4, color: p.ink)),
-        ),
-      ]);
-    } else {
-      label = '돌리기';
-      child = Column(mainAxisSize: MainAxisSize.min, children: [
-        Icon(Icons.autorenew_rounded, color: p.accent, size: 30),
-        Text(_spinning ? '도는 중' : '돌리기',
-            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: p.accent)),
-      ]);
-    }
-    final VoidCallback? onTap = _editing ? _toggleEdit : (n < 2 ? _addItems : (_spinning ? null : _spin));
-    return Padding(
-      padding: const EdgeInsets.all(4),
-      child: Semantics(
-        button: true,
-        label: label,
-        excludeSemantics: true,
-        child: Material(
-          color: p.surface,
-          shape: const CircleBorder(),
-          elevation: 3,
-          shadowColor: p.ink.withValues(alpha: 0.25),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: onTap,
-            child: Center(child: Padding(padding: const EdgeInsets.all(8), child: child)),
-          ),
-        ),
-      ),
-    );
-  }
+  @override
+  Widget build(BuildContext context) => Container(
+        width: 12,
+        height: 12,
+        decoration: BoxDecoration(
+            color: color, shape: BoxShape.circle, border: Border.all(color: const Color(0x38000000))),
+      );
+}
+
+/// 판 둘레를 잡은 손가락은 판이 바로 가져간다(목록 스크롤과 다투지 않게). 가운데·바깥은 놓아준다.
+class _Grab extends EagerGestureRecognizer {
+  _Grab(this.ok);
+  final bool Function(Offset) ok;
+
+  @override
+  bool isPointerAllowed(PointerDownEvent event) => ok(event.localPosition) && super.isPointerAllowed(event);
 }

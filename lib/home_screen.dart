@@ -4,18 +4,17 @@ import 'folder_screen.dart';
 import 'main.dart';
 import 'palette.dart';
 import 'store.dart';
+import 'wheel.dart';
 
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
 
   Future<void> _newFolder(BuildContext context) async {
-    final name = await askName(context,
-        title: '새 폴더', action: '만들기', hint: '예: 저녁식사, 여행하기');
+    final name = await askName(context, title: '새 폴더', action: '만들기', hint: '예: 저녁식사, 여행하기');
     if (name == null || !context.mounted) return;
     final f = store.addFolder(name);
-    // 막 만든 폴더는 후보가 없으니 바로 편집으로 연다.
-    Navigator.push(context,
-        MaterialPageRoute(builder: (_) => FolderScreen(folderId: f.id, startEditing: true)));
+    // 막 만든 폴더는 후보가 없으니 바로 후보 넣기를 연다.
+    Navigator.push(context, MaterialPageRoute(builder: (_) => FolderScreen(folderId: f.id, startEditing: true)));
   }
 
   @override
@@ -31,7 +30,7 @@ class HomeScreen extends StatelessWidget {
               : FloatingActionButton.extended(
                   onPressed: () => _newFolder(context),
                   icon: const Icon(Icons.add),
-                  label: const Text('새 폴더', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+                  label: const Text('새 폴더'),
                 ),
           body: SafeArea(
             child: CustomScrollView(
@@ -41,14 +40,11 @@ class HomeScreen extends StatelessWidget {
                     padding: const EdgeInsets.fromLTRB(20, 28, 20, 20),
                     child: Text('룰렛',
                         style: TextStyle(
-                            fontSize: 36, fontWeight: FontWeight.w900, letterSpacing: -1, color: p.ink)),
+                            fontSize: 36, fontWeight: FontWeight.w900, letterSpacing: -1, height: 1.2, color: p.ink)),
                   ),
                 ),
                 if (folders.isEmpty)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: _Empty(onCreate: () => _newFolder(context)),
-                  )
+                  SliverFillRemaining(hasScrollBody: false, child: _Empty(onCreate: () => _newFolder(context)))
                 else
                   SliverPadding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 16, 120),
@@ -74,81 +70,49 @@ class _FolderRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = Palette.of(context);
-    return Material(
-      color: p.surface,
-      borderRadius: BorderRadius.circular(18),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: () => Navigator.push(
-            context, MaterialPageRoute(builder: (_) => FolderScreen(folderId: folder.id))),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 96),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-            child: Row(
-              children: [
-                MiniBoard(count: folder.items.length, size: 60),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(folder.name,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              fontSize: 22, fontWeight: FontWeight.w900, letterSpacing: -0.4, color: p.ink)),
-                      const SizedBox(height: 4),
-                      Text('후보 ${folder.items.length}개', style: TextStyle(fontSize: 14, color: p.muted)),
-                    ],
+    final radius = BorderRadius.circular(18);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: p.card,
+        borderRadius: radius,
+        boxShadow: const [BoxShadow(color: Color(0x122A1D14), blurRadius: 2, offset: Offset(0, 1))],
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: radius,
+          onTap: () =>
+              Navigator.push(context, MaterialPageRoute(builder: (_) => FolderScreen(folderId: folder.id))),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 96),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 8, 16),
+              child: Row(
+                children: [
+                  MiniWheel(count: folder.items.length, size: 60),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(folder.name,
+                            style: TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                height: 1.3,
+                                letterSpacing: -0.3,
+                                color: p.ink)),
+                        const SizedBox(height: 4),
+                        Text('후보 ${folder.items.length}개', style: TextStyle(fontSize: 14, color: p.muted)),
+                      ],
+                    ),
                   ),
-                ),
-                Icon(Icons.chevron_right, color: p.muted),
-              ],
+                  SizedBox.square(dimension: 48, child: Icon(Icons.chevron_right_rounded, color: p.muted)),
+                ],
+              ),
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-/// 홈에서 폴더 옆에 보이는 작은 판. 후보 수만큼 칸이 채워진다.
-class MiniBoard extends StatelessWidget {
-  const MiniBoard({super.key, required this.count, required this.size});
-  final int count;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = Palette.of(context);
-    final colors = List<Color>.filled(9, p.empty);
-    for (var i = 0; i < count && i < ring.length; i++) {
-      colors[ring[i]] = p.tile(i);
-    }
-    colors[4] = p.bg;
-    final gap = size / 20;
-    return SizedBox.square(
-      dimension: size,
-      child: Column(
-        children: [
-          for (var r = 0; r < 3; r++) ...[
-            if (r > 0) SizedBox(height: gap),
-            Expanded(
-              child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                for (var c = 0; c < 3; c++) ...[
-                  if (c > 0) SizedBox(width: gap),
-                  Expanded(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                          color: colors[r * 3 + c], borderRadius: BorderRadius.circular(size / 15)),
-                    ),
-                  ),
-                ],
-              ]),
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -166,15 +130,23 @@ class _Empty extends StatelessWidget {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const MiniBoard(count: 0, size: 132),
+          const MiniWheel(count: 0, size: 132, flapper: true),
           const SizedBox(height: 28),
           Text('첫 폴더를 만들어 보세요',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: p.ink)),
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, letterSpacing: -0.3, color: p.ink)),
           const SizedBox(height: 8),
           Text('저녁 메뉴, 여행지처럼\n고민되는 것마다 폴더를 하나씩 만들어요.',
               textAlign: TextAlign.center, style: TextStyle(fontSize: 15, height: 1.5, color: p.muted)),
           const SizedBox(height: 28),
-          FilledButton.icon(onPressed: onCreate, icon: const Icon(Icons.add), label: const Text('새 폴더')),
+          FilledButton.icon(
+            onPressed: onCreate,
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(0, 56),
+              padding: const EdgeInsetsDirectional.only(start: 22, end: 28),
+            ),
+            icon: const Icon(Icons.add),
+            label: const Text('새 폴더'),
+          ),
         ],
       ),
     );

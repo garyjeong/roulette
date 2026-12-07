@@ -28,13 +28,14 @@ class RouletteApp extends StatelessWidget {
   }
 }
 
-/// 이름 하나를 받는 아래 시트. 취소하면 null.
+/// 이름 하나를 받는 아래 시트. 취소하면 null. [taken]이 참인 이름(이미 있는 이름)은 받지 않는다.
 Future<String?> askName(
   BuildContext context, {
   required String title,
   required String action,
   String initial = '',
   String hint = '',
+  bool Function(String name)? taken,
 }) {
   final controller = TextEditingController(text: initial);
   return showModalBottomSheet<String>(
@@ -42,9 +43,10 @@ Future<String?> askName(
     isScrollControlled: true,
     showDragHandle: true,
     builder: (context) {
+      bool dup(String v) => v != initial && (taken?.call(v) ?? false);
       void submit() {
         final v = controller.text.trim();
-        if (v.isNotEmpty) Navigator.pop(context, v);
+        if (v.isNotEmpty && !dup(v)) Navigator.pop(context, v);
       }
 
       return Padding(
@@ -53,23 +55,29 @@ Future<String?> askName(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+            Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
             const SizedBox(height: 16),
-            TextField(
-              controller: controller,
-              autofocus: true,
-              maxLength: 20,
-              textInputAction: TextInputAction.done,
-              onSubmitted: (_) => submit(),
-              decoration: InputDecoration(hintText: hint, border: const OutlineInputBorder()),
-            ),
-            const SizedBox(height: 8),
             ListenableBuilder(
               listenable: controller,
-              builder: (context, _) => FilledButton(
-                onPressed: controller.text.trim().isEmpty ? null : submit,
-                child: Text(action),
-              ),
+              builder: (context, _) {
+                final v = controller.text.trim();
+                return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  TextField(
+                    controller: controller,
+                    autofocus: true,
+                    maxLength: 20,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => submit(),
+                    decoration: InputDecoration(
+                      hintText: hint,
+                      errorText: dup(v) ? '「$v」은(는) 이미 있어요' : null,
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton(onPressed: v.isEmpty || dup(v) ? null : submit, child: Text(action)),
+                ]);
+              },
             ),
           ],
         ),

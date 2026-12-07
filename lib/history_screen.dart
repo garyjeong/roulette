@@ -43,7 +43,7 @@ class HistoryScreen extends StatelessWidget {
       rows.add(Container(
         margin: const EdgeInsets.only(bottom: 8),
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(16)),
+        decoration: BoxDecoration(color: p.card, borderRadius: BorderRadius.circular(16)),
         child: Row(
           children: [
             Expanded(
