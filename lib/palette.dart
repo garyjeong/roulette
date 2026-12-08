@@ -31,7 +31,7 @@ class Palette {
   final Color bg, card, ink, muted, btn, onBtn;
   final Color rimHi, rimMid, rimLo, hub, hubHi, hubLo, pin, flap, flapLine, wood, woodLo, sep;
 
-  /// 후보 색 8개와 그 위에 쓰는 글자색. i번째 후보가 i번째 색을 쓴다.
+  /// 후보 색 12개와 그 위에 쓰는 글자색. i번째 후보가 i번째 색을 쓴다.
   final List<Color> slots, slotInk;
 
   static const light = Palette(
@@ -56,10 +56,13 @@ class Palette {
     slots: [
       Color(0xFFC8372D), Color(0xFFF3E3B5), Color(0xFF1F6F64), Color(0xFFF2B632),
       Color(0xFF2F4A7A), Color(0xFFF4C7B8), Color(0xFF5B3A7A), Color(0xFFBFD8A5),
+      // 9~12번째: 하늘·캐러멜·주황·숲초록. 마지막 후보가 첫 칸(빨강) 옆에 와도 구분되는 순서.
+      Color(0xFF9CCBD6), Color(0xFF8C5A2E), Color(0xFFE8A15A), Color(0xFF3E6B3A),
     ],
     slotInk: [
       Color(0xFFFFF8EA), Color(0xFF2A1D14), Color(0xFFFFF8EA), Color(0xFF2A1D14),
       Color(0xFFFFF8EA), Color(0xFF2A1D14), Color(0xFFFFF8EA), Color(0xFF2A1D14),
+      Color(0xFF2A1D14), Color(0xFFFFF8EA), Color(0xFF2A1D14), Color(0xFFFFF8EA),
     ],
   );
 
@@ -85,10 +88,12 @@ class Palette {
     slots: [
       Color(0xFFA93226), Color(0xFFE0CFA0), Color(0xFF1B5E55), Color(0xFFD9A02B),
       Color(0xFF2A416B), Color(0xFFDDAE9F), Color(0xFF4F3369), Color(0xFFA6BF8E),
+      Color(0xFF86B2BD), Color(0xFF7A4E28), Color(0xFFCC8A4C), Color(0xFF345C31),
     ],
     slotInk: [
       Color(0xFFFFF4E0), Color(0xFF21170F), Color(0xFFFFF4E0), Color(0xFF21170F),
       Color(0xFFFFF4E0), Color(0xFF21170F), Color(0xFFFFF4E0), Color(0xFF21170F),
+      Color(0xFF21170F), Color(0xFFFFF4E0), Color(0xFF21170F), Color(0xFFFFF4E0),
     ],
   );
 

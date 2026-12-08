@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 한 폴더에 넣을 수 있는 후보 수. 돌림판을 8칸까지 나눈다.
-const maxItems = 8;
+/// 한 폴더에 넣을 수 있는 후보 수. 돌림판을 12칸까지 나눈다(사용자 결정, 2026-12-08).
+const maxItems = 12;
 
 class Pick {
   Pick(this.name, this.at);

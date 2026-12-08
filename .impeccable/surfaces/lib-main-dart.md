@@ -9,7 +9,7 @@ related_targets: ["lib/folder_screen.dart", "lib/wheel.dart", "lib/home_screen.d
 
 - 모드: Operate. 부부 두 사람이 고민될 때 꺼내 바로 돌린다.
 - 화면: 홈(폴더 목록) · 폴더(핀 돌림판, 후보 목록, 후보 편집 시트) · 기록.
-- 결정: 후보 8개까지, 모두 같은 확률. 결과는 폴더마다 전부 기록. 첫 화면은 빈 판 + 「새 폴더」. 서버 없음.
+- 결정: 후보 12개까지(2026-12-08 8개에서 올림), 모두 같은 확률. 결과는 폴더마다 전부 기록. 첫 화면은 빈 판 + 「새 폴더」. 서버 없음.
 - 방향은 사용자가 고정(2026-12-07): 「실제 룰렛처럼」 3안 중 「핀 돌림판」. 캔버스 https://claude.ai/artifact/Mxb1eAWB1xyLYe9sBX5XUX (Pin·PinResult·PinTwo·PinEight·PinHome), 확인받은 흐름도 검토 https://claude.ai/artifact/4r4mTAnFB1a6ux3Dg17AvU (판 1796632695-4515).
 - 옛 방향 「순환 보드」(3×3 판 둘레를 도는 불빛)는 이 판으로 대체됐다.
 

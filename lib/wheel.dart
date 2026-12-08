@@ -6,11 +6,12 @@ import 'package:flutter/material.dart';
 
 import 'palette.dart';
 
-/// 후보 n개를 판에 몇 칸으로 놓는지. 2→8칸, 3→6칸, 4→8칸, 5~8→n칸(A,B,A,B… 반복).
+/// 후보 n개를 판에 몇 칸으로 놓는지. 2→8칸, 3→6칸, 4→8칸, 5~12→n칸(A,B,A,B… 반복).
 int slotCount(int n) => switch (n) { 2 => 8, 3 => 6, 4 => 8, _ => n };
 
-/// 칸마다 꽂는 핀 수. 판 전체 핀이 14~18개가 된다.
-int pinsPerSlot(int slots) => (16 / slots).round();
+/// 칸마다 꽂는 핀 수. 8칸까지는 판 전체 핀이 14~18개, 9칸부터는 칸마다 2개.
+/// 칸 안쪽에 핀이 하나는 있어야 「핀에 걸려 섬」을 만들 수 있어 2개 아래로 내려가지 않는다.
+int pinsPerSlot(int slots) => max(2, (16 / slots).round());
 
 /// 후보 n개(2개 이상)일 때 판 전체 핀 수와 이웃한 핀 사이 각도(°).
 int pinCount(int n) => slotCount(n) * pinsPerSlot(slotCount(n));
@@ -343,6 +344,7 @@ class _LabelPainter extends CustomPainter {
     final n = names.length;
     if (n == 0) return;
     final s = n == 1 ? 1 : slotCount(n);
+    if (s >= 9) return _paintRadial(canvas, s);
     final w = 360 / s;
     final fs = s <= 6 ? 22.0 : 18.0;
     final h = 2 * fs * 1.12 + 2;
@@ -383,6 +385,38 @@ class _LabelPainter extends CustomPainter {
         ..rotate(s == 1 ? 0 : (j + 0.5) * w * pi / 180)
         ..translate(0, -radius);
       tp.paint(canvas, Offset(-bw / 2, -tp.height / 2));
+      canvas.restore();
+      tp.dispose();
+    }
+  }
+
+  /// 9칸부터는 칸이 좁아 가로로는 네 글자도 안 들어간다. 이름을 가운데에서 바깥으로 한 줄로 쓴다.
+  void _paintRadial(Canvas canvas, int s) {
+    const outer = 146.0, inner = 44.0, length = outer - inner; // 축(반지름 32) 바깥부터 테두리 안쪽까지
+    final w = 360 / s;
+    TextStyle style(double size, Color color) =>
+        TextStyle(fontFamily: font, fontSize: size, fontWeight: FontWeight.w700, height: 1.1, color: color);
+    for (var j = 0; j < s; j++) {
+      var size = 17.0;
+      TextPainter make() => TextPainter(
+            text: TextSpan(text: names[j], style: style(size, p.slotInk[j])),
+            textAlign: TextAlign.right,
+            textDirection: TextDirection.ltr,
+            maxLines: 1,
+            ellipsis: '…',
+          )..layout(minWidth: length, maxWidth: length);
+      var tp = make();
+      // 길면 12까지 줄이고, 그래도 넘치면 말줄임표.
+      while (tp.didExceedMaxLines && size > 12) {
+        tp.dispose();
+        size -= 1;
+        tp = make();
+      }
+      canvas
+        ..save()
+        ..translate(_c.dx, _c.dy)
+        ..rotate(((j + 0.5) * w - 90) * pi / 180);
+      tp.paint(canvas, Offset(inner, -tp.height / 2));
       canvas.restore();
       tp.dispose();
     }

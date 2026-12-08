@@ -9,8 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   test('후보 수마다 칸과 핀 수', () {
-    expect([for (var n = 2; n <= maxItems; n++) slotCount(n)], [8, 6, 8, 5, 6, 7, 8]);
-    expect([for (var n = 2; n <= maxItems; n++) pinCount(n)], [16, 18, 16, 15, 18, 14, 16]);
+    expect([for (var n = 2; n <= maxItems; n++) slotCount(n)], [8, 6, 8, 5, 6, 7, 8, 9, 10, 11, 12]);
+    expect([for (var n = 2; n <= maxItems; n++) pinCount(n)], [16, 18, 16, 15, 18, 14, 16, 18, 20, 22, 24]);
   });
 
   test('판은 미리 뽑은 후보의 칸에, 칸 경계에서 4° 넘게 떨어져 선다', () {
@@ -48,7 +48,7 @@ void main() {
   });
 
   test('모든 후보가 같은 확률로 뽑힌다 (후보 수마다 10만 번, 카이제곱 0.1%)', () {
-    const critical = [10.83, 13.82, 16.27, 18.47, 20.52, 22.46, 24.32]; // 자유도 1~7
+    const critical = [10.83, 13.82, 16.27, 18.47, 20.52, 22.46, 24.32, 26.12, 27.88, 29.59, 31.26]; // 자유도 1~11
     final rng = Random(7);
     for (var n = 2; n <= maxItems; n++) {
       final counts = List.filled(n, 0);
